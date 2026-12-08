@@ -73,8 +73,9 @@ func (c Config) Provider(v BinaryProvider) Config { c.provider = v; return c }
 // Root callers must set both UID and GID to nonzero values explicitly.
 func (c Config) RunAs(v User) Config { c.identity = &v; return c }
 
-// Supervisor selects the companion CLI executable. Released library versions
-// can download their matching companion automatically. Source builds must set it.
+// Supervisor selects the companion CLI executable, or the current executable
+// when main calls MaybeRunSupervisor. Released library versions can download
+// their matching companion automatically. Source builds must set it.
 func (c Config) Supervisor(path string) Config { c.supervisorPath = path; return c }
 
 // UnixSocket selects a private Unix socket directory and disables TCP.

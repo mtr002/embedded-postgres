@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/fergusstrange/embedded-postgres/v2/internal/filelock"
 	"github.com/fergusstrange/embedded-postgres/v2/internal/platform"
+	"github.com/fergusstrange/embedded-postgres/v2/internal/supervisor"
 	"io"
 	"net/http"
 	"net/url"
@@ -21,6 +22,62 @@ import (
 
 // ReleaseVersion is set for CLI builds; Go consumers use module build metadata.
 var ReleaseVersion = "v2.0.0-dev"
+
+const (
+	supervisorArg = "__supervise"
+	commandArg    = "__command"
+)
+
+// MaybeRunSupervisor runs the internal supervisor protocol when the current
+// process was re-executed by EmbeddedPostgres via Config.Supervisor(exe).
+//
+// Single-binary Go applications that prefer not to distribute or download a
+// separate companion executable can call MaybeRunSupervisor at the start of
+// main, before flag parsing or application setup, and pass os.Executable() to
+// Config.Supervisor:
+//
+//	func main() {
+//		if handled, err := embeddedpostgres.MaybeRunSupervisor(); handled {
+//			if err != nil {
+//				fmt.Fprintln(os.Stderr, err)
+//				os.Exit(1)
+//			}
+//			os.Exit(0)
+//		}
+//		// Normal application startup.
+//	}
+//
+// Normal invocations return (false, nil) immediately without reading stdin,
+// writing stdout, or installing signal handlers. When handled is true, the
+// caller should exit immediately without running application logic.
+//
+// With Config.RunAs on Unix, EmbeddedPostgres copies the configured supervisor
+// executable into each instance's temporary WorkDir so the target OS account
+// can run it. Self-supervising a large host binary incurs that per-instance
+// copy cost when combined with RunAs.
+func MaybeRunSupervisor() (handled bool, err error) {
+	return runSupervisor(os.Args, os.Stdin, os.Stdout, platform.IgnoreSIGPIPE)
+}
+
+func runSupervisor(args []string, stdin io.Reader, stdout io.Writer, prepareSignals func()) (bool, error) {
+	if len(args) != 2 {
+		return false, nil
+	}
+	switch args[1] {
+	case supervisorArg:
+		if prepareSignals != nil {
+			prepareSignals()
+		}
+		return true, supervisor.Run(stdin, stdout)
+	case commandArg:
+		if prepareSignals != nil {
+			prepareSignals()
+		}
+		return true, supervisor.RunCommand(stdin, stdout)
+	default:
+		return false, nil
+	}
+}
 
 func resolveSupervisor(ctx context.Context, c Config) (string, error) {
 	selected := c.supervisorPath

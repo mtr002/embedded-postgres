@@ -42,8 +42,11 @@ Test binaries use the version recorded in the module-cache source path when Go
 omits dependency build metadata. When using a source checkout, local `replace`,
 or vendored tests without that version information,
 build `go build -o /absolute/path/embedded-postgres ./cmd/embedded-postgres` and set
-`EP_SUPERVISOR` or `Config.Supervisor`. Offline users must prefetch PostgreSQL and
-provide an already installed supervisor. No system Go compiler is used at runtime.
+`EP_SUPERVISOR` or `Config.Supervisor`. Single-binary Go applications can also
+call `MaybeRunSupervisor()` at the start of `main` and pass `os.Executable()` to
+`Config.Supervisor` instead of shipping a separate companion binary. Offline users
+must prefetch PostgreSQL and provide an already installed supervisor. No system Go
+compiler is used at runtime.
 
 On Unix, a root caller must supply `RunAs(User{UID: ..., GID: ...})` for an existing
 non-root OS user. That user needs access to any caller-supplied persistent data or

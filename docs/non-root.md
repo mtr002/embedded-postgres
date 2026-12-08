@@ -33,6 +33,9 @@ The library creates a private workspace, assigns its ownership, and copies the
 immutable binary installation and supervisor there when RunAs is used. This avoids
 requiring access through `/root` or changing permissions on a caller's home/cache.
 Data, password files, and sockets created by the library receive the same owner.
+Self-supervising binaries that use `MaybeRunSupervisor` with
+`Config.Supervisor(exe)` incur that per-instance copy of their own executable
+when combined with `RunAs`.
 
 The installation copy is per instance, including for a custom provider. For root
 CI suites, use [`eptest.Run`](testing.md) to share one instance across the suite,

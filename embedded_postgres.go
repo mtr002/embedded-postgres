@@ -353,7 +353,7 @@ func (ep *EmbeddedPostgres) StartContext(ctx context.Context) (err error) {
 	return nil
 }
 func (ep *EmbeddedPostgres) launch(ctx context.Context, s *session, helper string, args []string) error {
-	cmd, release, err := platform.Command(context.Background(), ep.config.identity, helper, "__supervise")
+	cmd, release, err := platform.Command(context.Background(), ep.config.identity, helper, supervisorArg)
 	if err != nil {
 		return err
 	}
@@ -452,7 +452,7 @@ func permanentConnectionError(output string) bool {
 }
 
 func (ep *EmbeddedPostgres) command(ctx context.Context, s *session, name string, args ...string) ([]byte, error) {
-	cmd, release, err := platform.Command(ctx, ep.config.identity, s.supervisorPath, "__command")
+	cmd, release, err := platform.Command(ctx, ep.config.identity, s.supervisorPath, commandArg)
 	if err != nil {
 		return nil, err
 	}

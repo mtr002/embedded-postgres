@@ -1,19 +1,28 @@
 package embeddedpostgres
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/fergusstrange/embedded-postgres/v2/internal/platform"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/fergusstrange/embedded-postgres/v2/internal/platform"
+	"github.com/fergusstrange/embedded-postgres/v2/internal/supervisor"
 )
 
 func TestSupervisorAcquisition(t *testing.T) {
@@ -202,5 +211,250 @@ func TestSupervisorSourceModuleVersion(t *testing.T) {
 		if got := sourceModuleVersion(source); got != "" {
 			t.Errorf("unversioned or unrelated source %s selected release %q", source, got)
 		}
+	}
+}
+
+type panicIO struct{}
+
+func (panicIO) Read([]byte) (int, error)  { panic("unexpected stdin read") }
+func (panicIO) Write([]byte) (int, error) { panic("unexpected stdout write") }
+
+func TestMaybeRunSupervisorUnhandled(t *testing.T) {
+	if handled, err := MaybeRunSupervisor(); handled || err != nil {
+		t.Fatalf("normal test invocation handled: (%v, %v)", handled, err)
+	}
+	cases := [][]string{
+		nil,
+		{},
+		{"app"},
+		{"app", "serve"},
+		{"app", "--help"},
+		{"app", supervisorArg, "extra"},
+		{"app", commandArg, "extra"},
+	}
+	for _, args := range cases {
+		signalsPrepared := false
+		handled, err := runSupervisor(args, panicIO{}, panicIO{}, func() { signalsPrepared = true })
+		if handled || err != nil {
+			t.Errorf("runSupervisor(%q) = (%v, %v), want (false, nil)", args, handled, err)
+		}
+		if signalsPrepared {
+			t.Errorf("runSupervisor(%q) touched signal handlers when unhandled", args)
+		}
+	}
+}
+
+func TestRunSupervisorDispatch(t *testing.T) {
+	// Guard owns a Windows process Job; subprocess tests cover Windows dispatch.
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows dispatch is covered by subprocess tests")
+	}
+	for _, arg := range []string{supervisorArg, commandArg} {
+		t.Run(arg, func(t *testing.T) {
+			signalsPrepared := 0
+			handled, err := runSupervisor([]string{"app", arg}, strings.NewReader("invalid"), io.Discard, func() { signalsPrepared++ })
+			if !handled || err == nil {
+				t.Fatalf("runSupervisor(%q) = (%v, %v), want (true, non-nil)", arg, handled, err)
+			}
+			if signalsPrepared != 1 {
+				t.Fatalf("prepareSignals called %d times, want 1", signalsPrepared)
+			}
+		})
+	}
+}
+
+func TestSelfSupervisorChild(t *testing.T) {
+	switch os.Getenv("EP_SELF_SUPERVISOR_MODE") {
+	case "echo":
+		fmt.Println("self-supervisor-ok")
+	case "sleep":
+		if err := os.WriteFile(os.Getenv("EP_SELF_SUPERVISOR_MARKER"), []byte("started"), 0600); err != nil {
+			os.Exit(3)
+		}
+		time.Sleep(time.Minute)
+	}
+}
+
+func TestMaybeRunSupervisorSelfReexec(t *testing.T) {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("non-root self-supervisor subprocess tests")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseEnv := append(os.Environ(), "EP_TEST_SELF_SUPERVISOR=1")
+
+	t.Run("normal", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, self, "-test.run=^TestSelfSupervisorChild$")
+		cmd.Env = append(baseEnv, "EP_SELF_SUPERVISOR_MODE=echo")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("normal invocation failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "self-supervisor-ok") {
+			t.Fatalf("unexpected normal output: %s", out)
+		}
+	})
+
+	t.Run("command", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, self, commandArg)
+		cmd.Env = append(baseEnv, "EP_SELF_SUPERVISOR_MODE=echo")
+		input, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer input.Close()
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		req := supervisor.Request{
+			Protocol: supervisor.Protocol,
+			Binary:   self,
+			Args:     []string{"-test.run=^TestSelfSupervisorChild$"},
+			DataDir:  t.TempDir(),
+		}
+		if err := json.NewEncoder(input).Encode(req); err != nil {
+			input.Close()
+			_ = cmd.Wait()
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("command self-reexec failed: %v\n%s", err, out.String())
+		}
+		if !strings.Contains(out.String(), "self-supervisor-ok") {
+			t.Fatalf("unexpected command output: %s", out.String())
+		}
+	})
+
+	t.Run("command-invalid", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, self, commandArg)
+		cmd.Env = baseEnv
+		cmd.Stdin = strings.NewReader("invalid")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("invalid command request succeeded: %s", out)
+		}
+	})
+
+	t.Run("supervise", func(t *testing.T) {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "started")
+		logPath := filepath.Join(dir, "child.log")
+		if err := os.WriteFile(logPath, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, self, supervisorArg)
+		cmd.Env = append(baseEnv, "EP_SELF_SUPERVISOR_MODE=sleep", "EP_SELF_SUPERVISOR_MARKER="+marker)
+		input, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			input.Close()
+			if cmd.ProcessState == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		}()
+		req := supervisor.Request{
+			Protocol:        supervisor.Protocol,
+			Binary:          self,
+			Args:            []string{"-test.run=^TestSelfSupervisorChild$"},
+			DataDir:         dir,
+			LogPath:         logPath,
+			ShutdownTimeout: time.Second,
+		}
+		if err := json.NewEncoder(input).Encode(req); err != nil {
+			t.Fatal(err)
+		}
+		var event supervisor.Event
+		if err := json.NewDecoder(output).Decode(&event); err != nil {
+			t.Fatalf("supervisor handshake failed: %v (stderr: %s)", err, stderr.String())
+		}
+		if event.Protocol != supervisor.Protocol || event.PID <= 0 {
+			t.Fatalf("invalid supervisor event: %+v", event)
+		}
+		for {
+			if _, err := os.Stat(marker); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("supervised child did not start (stderr: %s)", stderr.String())
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		input.Close()
+		_, _ = io.Copy(io.Discard, output)
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("supervisor exit failed: %v (stderr: %s)", err, stderr.String())
+		}
+	})
+}
+
+func TestSelfSupervisorPostgresLifecycle(t *testing.T) {
+	bin := os.Getenv("EP_TEST_BIN")
+	if bin == "" {
+		t.Skip("set EP_TEST_BIN")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := DefaultConfig().
+		Port(0).
+		StartTimeout(time.Minute).
+		BinariesPath(filepath.Dir(bin)).
+		Supervisor(self).
+		Environment("EP_TEST_SELF_SUPERVISOR=1")
+	if version := os.Getenv("EP_TEST_VERSION"); version != "" {
+		c = c.Version(PostgresVersion(version))
+	}
+	if uid := os.Getenv("EP_TEST_UID"); uid != "" {
+		u, err := strconv.ParseUint(uid, 10, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := strconv.ParseUint(os.Getenv("EP_TEST_GID"), 10, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c = c.RunAs(User{UID: uint32(u), GID: uint32(g)})
+	}
+	pg := NewDatabase(c)
+	if err := pg.Start(); err != nil {
+		t.Fatal(err)
+	}
+	work := pg.Info().WorkDir
+	if pg.GetPort() == 0 || pg.ConnectionURL() == "" {
+		pg.Close()
+		t.Fatal("missing endpoint")
+	}
+	if err := pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(work); !os.IsNotExist(err) {
+		t.Fatal("workspace remains")
 	}
 }

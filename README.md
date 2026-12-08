@@ -82,6 +82,32 @@ guarantee graceful shutdown after whole-machine failure or simultaneous forced
 termination of the supervisor and PostgreSQL. Persistent data still requires the
 same care as any PostgreSQL cluster.
 
+Single-binary Go tools that prefer not to ship or download a separate companion
+executable can opt in to self-supervision by calling `MaybeRunSupervisor` at the
+start of `main` and passing `os.Executable()` to `Config.Supervisor`:
+
+```go
+func main() {
+    if handled, err := postgres.MaybeRunSupervisor(); handled {
+        if err != nil {
+            fmt.Fprintln(os.Stderr, err)
+            os.Exit(1)
+        }
+        os.Exit(0)
+    }
+    exe, err := os.Executable()
+    if err != nil {
+        log.Fatal(err)
+    }
+    pg := postgres.NewDatabase(postgres.DefaultConfig().Port(0).Supervisor(exe))
+    ...
+}
+```
+
+Normal invocations return `(false, nil)` with no side effects. When combined
+with `RunAs` on Unix, the configured supervisor executable is copied into each
+instance's temporary `WorkDir`; see [non-root execution](docs/non-root.md).
+
 ## Storage and extension points
 
 ```go

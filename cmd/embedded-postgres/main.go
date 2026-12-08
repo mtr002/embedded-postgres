@@ -6,26 +6,21 @@ import (
 	"fmt"
 	"os"
 
+	embeddedpostgres "github.com/fergusstrange/embedded-postgres/v2"
 	"github.com/fergusstrange/embedded-postgres/v2/internal/cli"
-	"github.com/fergusstrange/embedded-postgres/v2/internal/supervisor"
+	"github.com/fergusstrange/embedded-postgres/v2/internal/platform"
 )
 
 func main() { os.Exit(run()) }
 func run() int {
-	prepareSignals()
-	if len(os.Args) == 2 && (os.Args[1] == "__command" || os.Args[1] == "__supervise") {
-		var err error
-		if os.Args[1] == "__command" {
-			err = supervisor.RunCommand(os.Stdin, os.Stdout)
-		} else {
-			err = supervisor.Run(os.Stdin, os.Stdout)
-		}
+	if handled, err := embeddedpostgres.MaybeRunSupervisor(); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
 		return 0
 	}
+	platform.IgnoreSIGPIPE()
 	ctx, cancel := cli.NotifyContext(context.Background())
 	defer cancel()
 	executable, err := os.Executable()
